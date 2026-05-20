@@ -77,5 +77,19 @@
       "api": "https://ikunzyapi.com/api.php/provide/vod",
       "name": "iKun资源"
     }
+  },
+  "lives": {
+    "fanmingming": {
+      "name": "范明明直播源",
+      "url": "https://live.fanmingming.cn/tv/m3u/ipv6.m3u",
+      "epg": "https://epg.112114.xyz/pp.xml",
+      "ua": "AptvPlayer/1.4.10"
+    },
+    "iptv_org": {
+      "name": "IPTV-Org",
+      "url": "https://iptv-org.github.io/iptv/countries/cn.m3u",
+      "epg": "https://epg.112114.xyz/pp.xml",
+      "ua": "AptvPlayer/1.4.10"
+    }
   }
 }
