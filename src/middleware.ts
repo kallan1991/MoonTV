@@ -4,6 +4,24 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { getAuthInfoFromCookie } from '@/lib/auth';
 
+// 签名密钥：优先 PASSWORD，其次 AUTH_SECRET，最后内置兜底
+function getSecret(): string {
+  return (
+    process.env.PASSWORD ||
+    process.env.AUTH_SECRET ||
+    'moontv-default-secret'
+  );
+}
+
+// 免登录开关，默认开启；设为 false 恢复原登录行为
+function isAutoLogin(): boolean {
+  return (process.env.AUTO_LOGIN ?? 'true') !== 'false';
+}
+
+function getAutoLoginUser(): string {
+  return process.env.AUTO_LOGIN_USER || 'default';
+}
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
@@ -13,49 +31,103 @@ export async function middleware(request: NextRequest) {
   }
 
   const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
-
-  // 如果没有设置密码，直接放行
-  if (storageType === 'localstorage' && !process.env.PASSWORD) {
-    return NextResponse.next();
-  }
-
-  // 从cookie获取认证信息
+  const secret = getSecret();
   const authInfo = getAuthInfoFromCookie(request);
 
-  if (!authInfo) {
-    return handleAuthFailure(request, pathname);
-  }
-
-  // localstorage模式：在middleware中完成验证
-  if (storageType === 'localstorage') {
-    if (!authInfo.password || authInfo.password !== process.env.PASSWORD) {
-      return handleAuthFailure(request, pathname);
-    }
+  // 认证通过直接放行
+  if (await checkAuthInfo(authInfo, storageType, secret)) {
     return NextResponse.next();
   }
 
-  // 其他模式：只验证签名
-  // 检查是否有用户名（非localStorage模式下密码不存储在cookie中）
-  if (!authInfo.username || !authInfo.signature) {
-    return handleAuthFailure(request, pathname);
+  // 免登录：签发默认用户的 cookie，并注入到本次请求的 header，让下游 route 立刻可见
+  if (isAutoLogin()) {
+    return autoLoginResponse(request, secret);
   }
 
-  // 验证签名（如果存在）
-  if (authInfo.signature) {
-    const isValidSignature = await verifySignature(
-      authInfo.username,
-      authInfo.signature,
-      process.env.PASSWORD || ''
-    );
-
-    // 签名验证通过即可
-    if (isValidSignature) {
-      return NextResponse.next();
-    }
+  // 无密码且 localstorage 模式：走原有警告页
+  if (!process.env.PASSWORD && storageType === 'localstorage') {
+    const warningUrl = new URL('/warning', request.url);
+    return NextResponse.redirect(warningUrl);
   }
 
-  // 签名验证失败或不存在签名
   return handleAuthFailure(request, pathname);
+}
+
+// 校验 cookie 内的认证信息
+async function checkAuthInfo(
+  authInfo: ReturnType<typeof getAuthInfoFromCookie>,
+  storageType: string,
+  secret: string
+): Promise<boolean> {
+  if (!authInfo) return false;
+
+  // localstorage 模式：直接比对密码
+  if (storageType === 'localstorage') {
+    return !!authInfo.password && authInfo.password === process.env.PASSWORD;
+  }
+
+  // 其他模式：校验用户名 + 签名
+  if (!authInfo.username || !authInfo.signature) return false;
+  return verifySignature(authInfo.username, authInfo.signature, secret);
+}
+
+// 生成免登录响应：注入 cookie 到 request 与 response
+async function autoLoginResponse(
+  request: NextRequest,
+  secret: string
+): Promise<NextResponse> {
+  const username = getAutoLoginUser();
+  const signature = await generateSignature(username, secret);
+  const payload = {
+    username,
+    signature,
+    timestamp: Date.now(),
+    role: 'user',
+  };
+  const json = JSON.stringify(payload);
+  const encoded = encodeURIComponent(json);
+
+  // 1) 注入到本次请求的 cookie header，使 route handler 读得到
+  const headers = new Headers(request.headers);
+  const existing = headers.get('cookie') || '';
+  const kept = existing
+    .split(';')
+    .map((s) => s.trim())
+    .filter((s) => s && !s.startsWith('auth='))
+    .join('; ');
+  headers.set('cookie', kept ? `${kept}; auth=${encoded}` : `auth=${encoded}`);
+
+  const response = NextResponse.next({ request: { headers } });
+
+  // 2) 同时下发 cookie 给浏览器，后续请求不再需要重算
+  response.cookies.set('auth', json, {
+    path: '/',
+    maxAge: 60 * 60 * 24 * 7,
+    sameSite: 'lax',
+    httpOnly: false,
+    secure: false,
+  });
+
+  return response;
+}
+
+// 生成签名
+async function generateSignature(
+  data: string,
+  secret: string
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(data));
+  return Array.from(new Uint8Array(signature))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 // 验证签名
@@ -69,7 +141,6 @@ async function verifySignature(
   const messageData = encoder.encode(data);
 
   try {
-    // 导入密钥
     const key = await crypto.subtle.importKey(
       'raw',
       keyData,
@@ -78,12 +149,10 @@ async function verifySignature(
       ['verify']
     );
 
-    // 将十六进制字符串转换为Uint8Array
     const signatureBuffer = new Uint8Array(
       signature.match(/.{1,2}/g)?.map((byte) => parseInt(byte, 16)) || []
     );
 
-    // 验证签名
     return await crypto.subtle.verify(
       'HMAC',
       key,
@@ -101,14 +170,11 @@ function handleAuthFailure(
   request: NextRequest,
   pathname: string
 ): NextResponse {
-  // 如果是 API 路由，返回 401 状态码
   if (pathname.startsWith('/api')) {
     return new NextResponse('Unauthorized', { status: 401 });
   }
 
-  // 否则重定向到登录页面
   const loginUrl = new URL('/login', request.url);
-  // 保留完整的URL，包括查询参数
   const fullUrl = `${pathname}${request.nextUrl.search}`;
   loginUrl.searchParams.set('redirect', fullUrl);
   return NextResponse.redirect(loginUrl);
@@ -132,6 +198,6 @@ function shouldSkipAuth(pathname: string): boolean {
 // 配置middleware匹配规则
 export const config = {
   matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|login|api/login|api/register|api/logout|api/cron|api/server-config).*)',
+    '/((?!_next/static|_next/image|favicon.ico|login|warning|api/login|api/register|api/logout|api/cron|api/server-config).*)',
   ],
 };
