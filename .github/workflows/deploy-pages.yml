@@ -39,7 +39,12 @@ jobs:
 
       - name: Verify build output
         run: |
-          test -f .vercel/output/static/_worker.js || { echo "_worker.js missing"; ls -la .vercel/output; exit 1; }
+          if [ -d .vercel/output/static/_worker.js ] || [ -f .vercel/output/static/_worker.js ]; then
+            echo "_worker.js found"
+          else
+            echo "_worker.js missing"; ls -la .vercel/output; exit 1
+          fi
+          ls -la .vercel/output/static | head -30
           du -sh .vercel/output/static
 
       - name: Publish to Cloudflare Pages
